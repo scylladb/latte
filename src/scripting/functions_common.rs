@@ -171,9 +171,10 @@ pub fn uniform(i: i64, min: f64, max: f64) -> VmResult<f64> {
 /// Generates random blob of data of given length.
 /// Parameter `seed` is used to seed the RNG.
 #[rune::function]
-pub fn blob(seed: i64, len: usize) -> Vec<u8> {
+pub fn blob(seed: i64, len: usize) -> VmResult<rune::runtime::Bytes> {
     let mut rng = SmallRng::seed_from_u64(seed as u64);
-    (0..len).map(|_| rng.random::<u8>()).collect()
+    let bytes: Vec<u8> = (0..len).map(|_| rng.random::<u8>()).collect();
+    VmResult::Ok(vm_try!(rune::runtime::Bytes::try_from(bytes)))
 }
 
 /// Shortest and longest segment of a compressible blob or text. 8 bytes is above the 4 bytes
@@ -208,19 +209,15 @@ pub fn compressible_blob(
     len: usize,
     repeat_pct: i64,
     alphabet_size: i64,
-) -> VmResult<Vec<u8>> {
+) -> VmResult<rune::runtime::Bytes> {
     let (repeat_pct, alphabet_size) = vm_try!(check_compressible_args(
         "compressible_blob",
         repeat_pct,
         alphabet_size,
         256
     ));
-    VmResult::Ok(compressible_blob_inner(
-        seed,
-        len,
-        repeat_pct,
-        alphabet_size,
-    ))
+    let bytes = compressible_blob_inner(seed, len, repeat_pct, alphabet_size);
+    VmResult::Ok(vm_try!(rune::runtime::Bytes::try_from(bytes)))
 }
 
 /// Generates a compressible string of given length, of the same characters as 'text'.
@@ -969,8 +966,8 @@ mod test {
     fn compressible_blob_is_callable_from_rune() {
         let call = |args| call_latte_function("compressible_blob", args);
         let value = call("7, 1000, 64, 40").expect("failed to call");
-        let bytes: Vec<u8> = rune::from_value(value).expect("not a byte vector");
-        assert_eq!(compressible_blob_inner(7, 1000, 64, 40), bytes);
+        let bytes: rune::runtime::Bytes = rune::from_value(value).expect("not bytes");
+        assert_eq!(compressible_blob_inner(7, 1000, 64, 40), bytes.as_slice());
 
         assert!(call("7, 1000, 101, 40").is_err());
         assert!(call("7, 1000, 64, 19").is_err());

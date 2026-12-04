@@ -4,6 +4,7 @@ use rust_embed::RustEmbed;
 use std::collections::HashMap;
 
 mod binary_file;
+mod bytes_compat;
 pub mod cluster_info;
 mod functions_common;
 pub mod retry_error;
@@ -91,6 +92,7 @@ fn try_install(
     rune_ctx.install(&latte_module)?;
     rune_ctx.install(&fs_module)?;
     rune_ctx.install(&iter_module)?;
+    rune_ctx.install(&bytes_compat::module()?)?;
 
     Ok(())
 }
@@ -129,6 +131,7 @@ fn try_install(
     rune_ctx.install(&latte_module)?;
     rune_ctx.install(&fs_module)?;
     rune_ctx.install(&iter_module)?;
+    rune_ctx.install(&bytes_compat::module()?)?;
 
     Ok(())
 }
