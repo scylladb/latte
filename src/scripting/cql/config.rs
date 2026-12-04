@@ -1,9 +1,10 @@
 use clap::builder::PossibleValue;
-use clap::{Parser, ValueEnum};
+use clap::{ArgAction, Parser, ValueEnum};
+use scylla::client::WriteCoalescingDelay;
 use scylla::routing::ShardAwarePortRange;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -70,6 +71,75 @@ pub struct DbConnectionConf {
     #[serde(default)]
     #[clap(long("tcp-reuse-address"))]
     pub tcp_reuse_address: bool,
+
+    /// Let the driver wait for more requests before flushing a connection's writes.
+    /// With 'false' the driver flushes as soon as the connection's queue is empty.
+    #[serde(default = "default_write_coalescing")]
+    #[clap(
+        long("write-coalescing"),
+        value_name = "BOOL",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    pub write_coalescing: bool,
+
+    /// How long the driver waits for more requests once the queue is empty:
+    /// 'yield' (one task yield, about 1-300 µs) or whole milliseconds such as '1ms'.
+    /// Has no effect with '--write-coalescing false'.
+    #[serde(default)]
+    #[clap(
+        long("write-coalescing-delay"),
+        value_name = "yield|<N>ms",
+        default_value_t
+    )]
+    pub write_coalescing_delay: CoalescingDelay,
+}
+
+fn default_write_coalescing() -> bool {
+    true
+}
+
+/// Driver's write coalescing delay, written as `yield` or `<N>ms`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoalescingDelay {
+    #[default]
+    Yield,
+    Millis(NonZeroU64),
+}
+
+impl CoalescingDelay {
+    pub fn driver_delay(&self) -> WriteCoalescingDelay {
+        match self {
+            Self::Yield => WriteCoalescingDelay::SmallNondeterministic,
+            Self::Millis(ms) => WriteCoalescingDelay::Milliseconds(*ms),
+        }
+    }
+}
+
+impl Display for CoalescingDelay {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Yield => write!(f, "yield"),
+            Self::Millis(ms) => write!(f, "{ms}ms"),
+        }
+    }
+}
+
+impl FromStr for CoalescingDelay {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "yield" {
+            return Ok(Self::Yield);
+        }
+        // The 'ms' suffix is required: elsewhere in latte a bare number is seconds.
+        s.strip_suffix("ms")
+            .and_then(|ms| ms.parse().ok())
+            .map(Self::Millis)
+            .ok_or_else(|| {
+                format!("Invalid delay '{s}', expected 'yield' or milliseconds >= 1 such as '1ms'")
+            })
+    }
 }
 
 /// Inclusive local port range, written as `LO..HI`.
@@ -306,6 +376,31 @@ mod tests {
         let conf: DbConnectionConf = serde_json::from_str(json).unwrap();
         assert_eq!(conf.shard_aware_port_range, PortRange::default());
         assert!(!conf.tcp_reuse_address);
+        // Reports from before the coalescing options ran with the driver default: on, yield.
+        assert!(conf.write_coalescing);
+        assert_eq!(conf.write_coalescing_delay, CoalescingDelay::Yield);
+    }
+
+    #[test]
+    fn coalescing_delay_parses_and_maps_to_driver() {
+        assert_eq!("yield", CoalescingDelay::default().to_string());
+        for (input, expected) in [("yield", "yield"), ("2ms", "2ms")] {
+            assert_eq!(
+                expected,
+                input.parse::<CoalescingDelay>().unwrap().to_string()
+            );
+        }
+        assert!(matches!(
+            "3ms".parse::<CoalescingDelay>().unwrap().driver_delay(),
+            WriteCoalescingDelay::Milliseconds(ms) if ms.get() == 3
+        ));
+        assert!(matches!(
+            CoalescingDelay::Yield.driver_delay(),
+            WriteCoalescingDelay::SmallNondeterministic
+        ));
+        for bad in ["0ms", "0", "5", "", "1s", "-1ms", "fast"] {
+            assert!(bad.parse::<CoalescingDelay>().is_err(), "{bad:?} accepted");
+        }
     }
 
     #[test]

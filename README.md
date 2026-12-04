@@ -199,6 +199,20 @@ established client sockets, and a co-located service that restarts during the ru
 own port. With `SO_REUSEADDR` on both sides the two do not conflict; check that the co-located service
 sets it too.
 
+### Write Coalescing
+
+By default the driver coalesces writes: each connection's writer drains its request queue, yields once
+to let more requests arrive, drains again and only then flushes. This saves syscalls but sends requests
+to each Scylla shard in bursts, which can leave shards idle between bursts at high throughput.
+
+```shell
+latte run ... --write-coalescing false <node address>          # flush as soon as the queue is empty
+latte run ... --write-coalescing-delay 1ms <node address>      # sleep 1 ms (not yield) before the last drain
+```
+
+`--write-coalescing-delay` takes `yield` (the default, about 1-300 µs) or whole milliseconds, and has no
+effect with `--write-coalescing false`. Compare both settings when tuning for peak throughput.
+
 ## Testing
 Latte has integration tests that run against a real ScyllaDB instance in a docker container. 
 To run them, execute: 
