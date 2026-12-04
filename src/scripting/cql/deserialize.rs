@@ -112,26 +112,19 @@ impl<'frame, 'metadata> DeserializeValue<'frame, 'metadata> for RuneValue {
                     .map(|time| Value::from(time.0))?
             }
             ColumnType::Native(NativeType::Blob) => {
-                // Note: is it intentional that blobs are representes as Vec of rune Bytes?
-                // I see that Value::Bytes exists.
+                // One rune value for the whole blob, the same type that `blob()` returns.
                 let bytes_slice =
                     <&'frame [u8] as DeserializeValue<'frame, 'metadata>>::deserialize(
                         typ,
                         Some(slice),
                     )?;
-                let mut rune_vec = RuneVec::new();
-                for byte in bytes_slice {
-                    rune_vec.push(Value::from(*byte)).map_err(|_| {
+                rune::runtime::Bytes::try_from(bytes_slice)
+                    .and_then(Value::new)
+                    .map_err(|_| {
                         DeserializationError::new(CassError(CassErrorKind::Error(
-                            "Failed to push byte to Rune vector".to_string(),
+                            "Failed to create bytes for blob".to_string(),
                         )))
-                    })?;
-                }
-                Value::vec(rune_vec.into_inner()).map_err(|_| {
-                    DeserializationError::new(CassError(CassErrorKind::Error(
-                        "Failed to create vector for blob".to_string(),
-                    )))
-                })?
+                    })?
             }
             ColumnType::Native(NativeType::Uuid) => {
                 let uuid =
@@ -526,15 +519,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_bytes_blob_gives_empty_vec() {
+    fn empty_bytes_blob_gives_empty_bytes() {
         let typ = ColumnType::Native(NativeType::Blob);
         let bytes = Bytes::new();
         let slice = FrameSlice::new(&bytes);
         let result = RuneValue::deserialize(&typ, Some(slice)).unwrap().0;
-        let vec = result
-            .borrow_ref::<rune::runtime::Vec>()
-            .expect("expected Vec");
-        assert!(vec.is_empty());
+        let blob = result
+            .borrow_ref::<rune::runtime::Bytes>()
+            .expect("expected Bytes");
+        assert!(blob.is_empty());
     }
 
     #[test]
@@ -636,18 +629,14 @@ mod tests {
     // ── blob ───────────────────────────────────────────────────────────────────
 
     #[test]
-    fn blob_becomes_vec_of_bytes() {
+    fn blob_becomes_bytes() {
         let typ = ColumnType::Native(NativeType::Blob);
         let bytes = cql_to_raw(&typ, CqlValue::Blob(vec![0xDE, 0xAD, 0xBE, 0xEF]));
         let binding = deser(&typ, &bytes);
-        let vec = binding
-            .borrow_ref::<rune::runtime::Vec>()
-            .expect("expected Vec");
-        assert_eq!(vec.len(), 4);
-        assert_eq!(vec[0].as_integer::<u8>().unwrap(), 0xDE);
-        assert_eq!(vec[1].as_integer::<u8>().unwrap(), 0xAD);
-        assert_eq!(vec[2].as_integer::<u8>().unwrap(), 0xBE);
-        assert_eq!(vec[3].as_integer::<u8>().unwrap(), 0xEF);
+        let blob = binding
+            .borrow_ref::<rune::runtime::Bytes>()
+            .expect("expected Bytes");
+        assert_eq!(blob.as_slice(), [0xDE, 0xAD, 0xBE, 0xEF]);
     }
 
     // ── UUID / Timeuuid ────────────────────────────────────────────────────────

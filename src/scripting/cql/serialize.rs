@@ -433,6 +433,18 @@ fn to_scylla_value(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<
 
     // Bytes (rune::runtime::Bytes)
     if let Ok(b) = v.borrow_ref::<rune::runtime::Bytes>() {
+        // A list, set, tuple or non-float vector column takes the bytes as integers,
+        // one per element, the way it took the byte list that 'blob' returned before.
+        let as_byte_list = || {
+            let vec = crate::scripting::bytes_compat::to_rune_vec(b.as_slice())
+                .into_result()
+                .map_err(|e| {
+                    Box::new(CassError(CassErrorKind::Error(format!(
+                        "Failed to convert bytes to a list: {e}"
+                    ))))
+                })?;
+            to_scylla_value(&vec, typ)
+        };
         return match typ {
             ColumnType::Native(NativeType::Blob) => Ok(Some(CqlValue::Blob(b.to_vec()))),
             // Fallback for byte strings that reach a float vector column
@@ -453,15 +465,29 @@ fn to_scylla_value(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<
                         .collect();
                     Ok(Some(CqlValue::Vector(elements)))
                 }
+                ColumnType::Native(
+                    NativeType::TinyInt
+                    | NativeType::SmallInt
+                    | NativeType::Int
+                    | NativeType::BigInt,
+                ) => as_byte_list(),
+                // No element of another type takes a byte, so say what the bytes
+                // can be bound to instead of failing on the first element.
                 _ => Err(Box::new(CassError(CassErrorKind::QueryParamConversion(
                     format!("byte string of {} bytes", b.len()),
                     format!("{typ:?}"),
                     Some(format!(
-                        "vector columns with {elem_typ:?} elements do not accept \
-                         packed byte strings"
+                        "vector columns with {elem_typ:?} elements do not accept byte \
+                         strings: float vectors take packed little-endian f32, \
+                         integer vectors take one byte per element"
                     )),
                 )))),
             },
+            ColumnType::Collection {
+                typ: CollectionType::List(_) | CollectionType::Set(_),
+                ..
+            }
+            | ColumnType::Tuple(_) => as_byte_list(),
             _ => type_mismatch(v, typ),
         };
     }
@@ -475,6 +501,10 @@ fn to_scylla_value(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<
                 Ok(Some(CqlValue::Blob(byte_vec)))
             }
             ColumnType::Tuple(tuple) => {
+                // More elements than tuple fields would index past the field types
+                if vec.len() > tuple.len() {
+                    return type_mismatch(v, typ);
+                }
                 let mut elements = Vec::with_capacity(vec.len());
                 for (i, current_element) in vec.iter().enumerate() {
                     elements.push(to_scylla_value(current_element, &tuple[i])?);
@@ -978,6 +1008,68 @@ mod tests {
         assert_eq!(result, Some(CqlValue::Blob(vec![1u8, 2u8, 3u8])));
     }
 
+    fn rune_bytes(bytes: &[u8]) -> Value {
+        rune::to_value(rune::runtime::Bytes::try_from(bytes).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_to_scylla_value_list_and_set_from_rune_bytes() {
+        let list = ColumnType::Collection {
+            frozen: false,
+            typ: CollectionType::List(Box::new(ColumnType::Native(NativeType::Int))),
+        };
+        assert_eq!(
+            to_scylla_value(&rune_bytes(&[1, 255]), &list).unwrap(),
+            Some(CqlValue::List(vec![CqlValue::Int(1), CqlValue::Int(255)]))
+        );
+        let set = ColumnType::Collection {
+            frozen: false,
+            typ: CollectionType::Set(Box::new(ColumnType::Native(NativeType::SmallInt))),
+        };
+        assert_eq!(
+            to_scylla_value(&rune_bytes(&[1, 255]), &set).unwrap(),
+            Some(CqlValue::Set(vec![
+                CqlValue::SmallInt(1),
+                CqlValue::SmallInt(255)
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_to_scylla_value_tuple_from_rune_bytes_wraps_like_a_byte_list() {
+        let typ = ColumnType::Tuple(vec![
+            ColumnType::Native(NativeType::TinyInt),
+            ColumnType::Native(NativeType::TinyInt),
+        ]);
+        let expected = Some(CqlValue::Tuple(vec![
+            Some(CqlValue::TinyInt(1)),
+            Some(CqlValue::TinyInt(-1)),
+        ]));
+        assert_eq!(
+            to_scylla_value(&rune_bytes(&[1, 255]), &typ).unwrap(),
+            expected
+        );
+        let byte_list = rune::to_value(vec![1u8, 255u8]).unwrap();
+        assert_eq!(to_scylla_value(&byte_list, &typ).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_to_scylla_value_tuple_from_too_long_bytes_or_list_is_a_type_mismatch() {
+        let typ = ColumnType::Tuple(vec![
+            ColumnType::Native(NativeType::Int),
+            ColumnType::Native(NativeType::Int),
+        ]);
+        assert!(to_scylla_value(&rune_bytes(&[1, 2, 3]), &typ).is_err());
+        let list = rune_vec(vec![rune_int(1), rune_int(2), rune_int(3)]);
+        assert!(to_scylla_value(&list, &typ).is_err());
+    }
+
+    #[test]
+    fn test_to_scylla_value_rune_bytes_to_text_is_a_type_mismatch() {
+        let result = to_scylla_value(&rune_bytes(&[1]), &ColumnType::Native(NativeType::Text));
+        assert!(result.is_err());
+    }
+
     // ── to_scylla_value tests (collections) ─────────────────────────
 
     #[test]
@@ -1175,14 +1267,48 @@ mod tests {
 
     #[test]
     fn test_to_scylla_value_vector_from_packed_bytes_non_float_elements() {
-        // Length would be right for one double, but only float vectors accept
-        // packed byte strings.
+        // Length would be right for one double, but only float vectors take
+        // packed byte strings, and only integer vectors take one byte per element.
         let val = rune::to_value(rune::runtime::Bytes::from_slice([0u8; 8]).unwrap()).unwrap();
         let typ = ColumnType::Vector {
             typ: Box::new(ColumnType::Native(NativeType::Double)),
             dimensions: 1,
         };
-        assert!(to_scylla_value(&val, &typ).is_err());
+        let err = to_scylla_value(&val, &typ).unwrap_err();
+        assert!(
+            err.to_string().contains("do not accept byte strings"),
+            "no hint in the error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_to_scylla_value_int_vectors_from_rune_bytes_take_a_byte_per_element() {
+        let val = rune_bytes(&[1, 255]);
+        let cases = [
+            (
+                NativeType::TinyInt,
+                vec![CqlValue::TinyInt(1), CqlValue::TinyInt(-1)],
+            ),
+            (
+                NativeType::SmallInt,
+                vec![CqlValue::SmallInt(1), CqlValue::SmallInt(255)],
+            ),
+            (NativeType::Int, vec![CqlValue::Int(1), CqlValue::Int(255)]),
+            (
+                NativeType::BigInt,
+                vec![CqlValue::BigInt(1), CqlValue::BigInt(255)],
+            ),
+        ];
+        for (elem_typ, expected) in cases {
+            let typ = ColumnType::Vector {
+                typ: Box::new(ColumnType::Native(elem_typ)),
+                dimensions: 2,
+            };
+            assert_eq!(
+                to_scylla_value(&val, &typ).unwrap(),
+                Some(CqlValue::Vector(expected))
+            );
+        }
     }
 
     // ── RuneQueryParams serialize tests ─────────────────────────────

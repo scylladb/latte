@@ -406,6 +406,10 @@ are pure, i.e. invoking them multiple times with the same parameters yields alwa
 - `latte::join(vector, separator)` – joins a collection of strings using a separator
 - `x.clamp(min, max)` – restricts the range of an integer or a float value to given range
 
+`blob`, `compressible_blob` and blob columns read back give `Bytes`, one value for the whole blob.
+A loop over it, `list == bytes`, `iter`, `get`, `contains`, `len` and indexing work as on a list of integers.
+For other list operations, e.g. `bytes == list` with the bytes on the left, call `.into_vec()`.
+
 #### Compressible blobs
 
 No compressor can shrink the random bytes of `latte::blob`, while real data usually compresses well.

@@ -1,0 +1,43 @@
+//! Alternator twin of `blob_api_compat.rn`.
+//!
+//! 'blob' and 'compressible_blob' give 'Bytes', which Alternator stores as a binary (B)
+//! attribute value. They gave a list of unsigned integers before, which the 'put' failed
+//! to convert. 'insert' puts the values, 'get' reads them back, checking that they come
+//! back as Bytes.
+
+use latte::*;
+
+const TABLE = latte::param!("table", "blob_api_compat");
+const BLOB_LEN = 64;
+
+pub async fn schema(db) {
+    db.create_table(TABLE, "pk").await?;
+}
+
+pub async fn insert(db, i) {
+    db.put(TABLE, #{
+        pk: `${i}`,
+        b: blob(i, BLOB_LEN),
+        cb: compressible_blob(i, BLOB_LEN, 50, 40),
+    }, ()).await?
+}
+
+pub async fn get(db, i) {
+    let item = db.get(TABLE, #{ pk: `${i}` }, #{ with_result: true, consistent_read: true }).await?;
+    if is_none(item) {
+        db.signal_failure(`pk ${i}: no item`).await?;
+        return;
+    }
+    let item = item.unwrap();
+    for name in ["b", "cb"] {
+        if !(item[name] is Bytes) {
+            db.signal_failure(`pk ${i}: '${name}' is not stored as binary`).await?;
+        }
+    }
+    if item["b"] != blob(i, BLOB_LEN) {
+        db.signal_failure(`pk ${i}: 'b' differs from blob()`).await?;
+    }
+    if item["cb"] != compressible_blob(i, BLOB_LEN, 50, 40) {
+        db.signal_failure(`pk ${i}: 'cb' differs from compressible_blob()`).await?;
+    }
+}
