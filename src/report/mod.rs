@@ -625,6 +625,15 @@ impl Display for RunConfigCmp<'_> {
             self.line("TCP SO_REUSEADDR", "", |conf| {
                 conf.connection.db.tcp_reuse_address.to_string()
             }),
+            #[cfg(feature = "cql")]
+            self.line("Write coalescing", "", |conf| {
+                let db = &conf.connection.db;
+                if db.write_coalescing {
+                    db.write_coalescing_delay.to_string()
+                } else {
+                    "off".to_string()
+                }
+            }),
             self.line("Concurrency", "req", |conf| {
                 Quantity::from(conf.concurrency)
             }),
@@ -1056,5 +1065,29 @@ mod tests {
             config_value(&args, "TCP SO_REUSEADDR").as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn write_coalescing_is_shown() {
+        for (args, expected) in [
+            (&[][..], "yield"),
+            (&["--write-coalescing-delay", "2ms"][..], "2ms"),
+            (&["--write-coalescing", "false"][..], "off"),
+            (
+                &[
+                    "--write-coalescing",
+                    "false",
+                    "--write-coalescing-delay",
+                    "2ms",
+                ][..],
+                "off",
+            ),
+        ] {
+            assert_eq!(
+                config_value(args, "Write coalescing").as_deref(),
+                Some(expected),
+                "args: {args:?}"
+            );
+        }
     }
 }
