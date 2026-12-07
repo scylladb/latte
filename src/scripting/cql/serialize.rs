@@ -496,8 +496,7 @@ fn to_scylla_value(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<
     if let Ok(vec) = v.borrow_ref::<RuneVec>() {
         return match typ {
             ColumnType::Native(NativeType::Blob) => {
-                let byte_vec: Vec<u8> =
-                    vec.iter().map(|v| v.as_unsigned().unwrap() as u8).collect();
+                let byte_vec: Vec<u8> = vec.iter().map(to_blob_byte).try_collect()?;
                 Ok(Some(CqlValue::Blob(byte_vec)))
             }
             ColumnType::Tuple(tuple) => {
@@ -576,8 +575,8 @@ fn to_scylla_value(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<
                 for item in vec.iter() {
                     if let Ok(tuple) = item.borrow_ref::<OwnedTuple>() {
                         if tuple.len() == 2 {
-                            let key = to_scylla_value(tuple.first().unwrap(), key_elt)?.unwrap();
-                            let value = to_scylla_value(tuple.get(1).unwrap(), value_elt)?.unwrap();
+                            let key = to_map_element(tuple.first().unwrap(), key_elt)?;
+                            let value = to_map_element(tuple.get(1).unwrap(), value_elt)?;
                             map_vec.push((key, value));
                         } else {
                             return Err(Box::new(CassError(CassErrorKind::QueryParamConversion(
@@ -604,6 +603,10 @@ fn to_scylla_value(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<
     if let Ok(tuple) = v.borrow_ref::<OwnedTuple>() {
         return match typ {
             ColumnType::Tuple(types) => {
+                // More elements than tuple fields would index past the field types
+                if tuple.len() > types.len() {
+                    return type_mismatch(v, typ);
+                }
                 let mut elements = Vec::with_capacity(tuple.len());
                 for (i, current_element) in tuple.iter().enumerate() {
                     elements.push(to_scylla_value(current_element, &types[i])?);
@@ -624,8 +627,8 @@ fn to_scylla_value(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<
                 let mut map_vec = Vec::with_capacity(obj.keys().len());
                 for (k, val) in obj.iter() {
                     let key = String::from(k.as_str());
-                    let key = to_scylla_value(&key.to_value().unwrap(), key_elt)?.unwrap();
-                    let value = to_scylla_value(val, value_elt)?.unwrap();
+                    let key = to_map_element(&key.to_value().unwrap(), key_elt)?;
+                    let value = to_map_element(val, value_elt)?;
                     map_vec.push((key, value));
                 }
                 Ok(Some(CqlValue::Map(map_vec)))
@@ -697,6 +700,33 @@ fn check_packed_float_len(
         ))));
     }
     Ok(())
+}
+
+/// Converts an element of a list bound to a blob column: an integer of the byte range.
+fn to_blob_byte(v: &Value) -> Result<u8, Box<CassError>> {
+    let byte = match (v.as_unsigned(), v.as_signed()) {
+        (Ok(u), _) => u8::try_from(u).ok(),
+        (_, Ok(i)) => u8::try_from(i).ok(),
+        _ => None,
+    };
+    byte.ok_or_else(|| {
+        Box::new(CassError(CassErrorKind::QueryParamConversion(
+            fmt_rune_value(v),
+            "NativeType::Blob".to_string(),
+            Some("a list bound to a blob column takes integers in 0..=255".to_string()),
+        )))
+    })
+}
+
+/// Converts a key or a value of a map. A map holds no nulls, so `None` is an error.
+fn to_map_element(v: &Value, typ: &ColumnType) -> Result<CqlValue, Box<CassError>> {
+    to_scylla_value(v, typ)?.ok_or_else(|| {
+        Box::new(CassError(CassErrorKind::QueryParamConversion(
+            fmt_rune_value(v),
+            "CollectionType::Map".to_string(),
+            None,
+        )))
+    })
 }
 
 fn type_mismatch(v: &Value, typ: &ColumnType) -> Result<Option<CqlValue>, Box<CassError>> {
@@ -1054,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn test_to_scylla_value_tuple_from_too_long_bytes_or_list_is_a_type_mismatch() {
+    fn test_to_scylla_value_too_long_tuple_is_a_type_mismatch() {
         let typ = ColumnType::Tuple(vec![
             ColumnType::Native(NativeType::Int),
             ColumnType::Native(NativeType::Int),
@@ -1062,6 +1092,8 @@ mod tests {
         assert!(to_scylla_value(&rune_bytes(&[1, 2, 3]), &typ).is_err());
         let list = rune_vec(vec![rune_int(1), rune_int(2), rune_int(3)]);
         assert!(to_scylla_value(&list, &typ).is_err());
+        let tuple = rune_tuple(vec![rune_int(1), rune_int(2), rune_int(3)]);
+        assert!(to_scylla_value(&tuple, &typ).is_err());
     }
 
     #[test]
@@ -1184,6 +1216,48 @@ mod tests {
         } else {
             panic!("Expected CqlValue::Map");
         }
+    }
+
+    fn rune_none() -> Value {
+        rune::to_value(None::<i64>).unwrap()
+    }
+
+    #[test]
+    fn test_to_scylla_value_blob_from_list_with_a_non_byte_element_is_an_error() {
+        let typ = ColumnType::Native(NativeType::Blob);
+        for element in [
+            rune_string("a"),
+            rune_float(1.0),
+            rune_none(),
+            rune_int(-1),
+            rune_int(256),
+        ] {
+            let val = rune_vec(vec![rune_int(1), element]);
+            assert!(to_scylla_value(&val, &typ).is_err());
+        }
+        // Integers of the byte range bind, signed and unsigned
+        let val = rune_vec(vec![rune_int(0), rune_int(255), Value::from(7u8)]);
+        assert_eq!(
+            to_scylla_value(&val, &typ).unwrap(),
+            Some(CqlValue::Blob(vec![0, 255, 7]))
+        );
+    }
+
+    #[test]
+    fn test_to_scylla_value_map_with_a_none_key_or_value_is_an_error() {
+        let typ = ColumnType::Collection {
+            frozen: false,
+            typ: CollectionType::Map(
+                Box::new(ColumnType::Native(NativeType::Text)),
+                Box::new(ColumnType::Native(NativeType::Int)),
+            ),
+        };
+        let none_value = rune_vec(vec![rune_tuple(vec![rune_string("key"), rune_none()])]);
+        assert!(to_scylla_value(&none_value, &typ).is_err());
+        let none_key = rune_vec(vec![rune_tuple(vec![rune_none(), rune_int(1)])]);
+        assert!(to_scylla_value(&none_key, &typ).is_err());
+        let object = rune_object(vec![("key", rune_none())]);
+        assert!(to_scylla_value(&object, &typ).is_err());
     }
 
     #[test]
