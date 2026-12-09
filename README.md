@@ -199,6 +199,21 @@ established client sockets, and a co-located service that restarts during the ru
 own port. With `SO_REUSEADDR` on both sides the two do not conflict; check that the co-located service
 sets it too.
 
+### Closed-loop Runs Near the Cluster Limit
+
+A lower Tokio event interval helps an unthrottled run to fill the cluster, when the client has many
+requests in flight:
+
+```shell
+latte run ... --tokio-event-interval 8 <node address>
+```
+
+`--tokio-event-interval` sets how many tasks a busy worker thread runs between 2 checks for network
+events (Tokio's default is 61). A worker also delays the flush of queued requests until that check.
+With many requests in flight per thread, responses and requests then wait for it and move in
+batches. A lower value shortens the wait at the cost of more system calls; compare a few values
+(e.g. 61, 8, 1) by the request latency and throughput of the same run.
+
 ## Testing
 Latte has integration tests that run against a real ScyllaDB instance in a docker container. 
 To run them, execute: 
