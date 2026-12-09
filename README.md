@@ -201,12 +201,36 @@ sets it too.
 
 ### Closed-loop Runs Near the Cluster Limit
 
-A lower Tokio event interval helps an unthrottled run to fill the cluster, when the client has many
-requests in flight:
+Two things help an unthrottled run to fill the cluster, when the client has many requests in flight:
+the replica choice by requests in flight, which is the default, and a lower Tokio event interval:
 
 ```shell
 latte run ... --tokio-event-interval 8 <node address>
 ```
+
+By default (`--replica-selection least-in-flight`) latte takes 2 random replicas of a request and
+sends it to the one with fewer requests in flight. This is the in-flight comparison of the Java
+driver 4.x (and so of cassandra-stress), without the rest of its slow replica avoidance: a request
+that timed out on the client is not counted anymore, and unhealthy or newly started replicas are not
+moved back. The choice needs 2 or more replicas (the Java driver needs 3), and for a tablets table
+it starts once the driver has learned the tablet of the key; other requests go to a random replica.
+
+`--replica-selection random` gives each replica the same share, as latte did before this option.
+In a closed loop one slow shard then collects the requests in flight and slows down every node, so
+use it to compare with older results or to make a slow node show up in the result.
+
+The choice by requests in flight does not work with `--rack`. With a rack latte sends a request to
+the replica in that rack, and a rack has at most 1 replica of a key, however many nodes it has, so
+there is nothing to compare it with. ScyllaDB requires this of a keyspace with tablets, which must
+be [RF-rack-valid](https://docs.scylladb.com/manual/stable/reference/glossary.html#term-RF-rack-valid-keyspace):
+its replication factor in a datacenter is a list of racks with exactly 1 replica in each, or a
+number equal to 0, 1 or the number of racks. A vnode keyspace or a Cassandra cluster with fewer
+racks than replicas can have more replicas of a key in the rack; latte then takes a random one of
+them. With `--rack`:
+
+- the default of `--replica-selection` is `random`;
+- `--replica-selection random` is accepted and changes nothing;
+- `--replica-selection least-in-flight` is rejected.
 
 `--tokio-event-interval` sets how many tasks a busy worker thread runs between 2 checks for network
 events (Tokio's default is 61). A worker also delays the flush of queued requests until that check.

@@ -758,10 +758,12 @@ async fn test_latte_cql_shard_aware_port_range_and_reuse_address() {
     assert_eq!(report_setting(&result, "TCP SO_REUSEADDR"), "true");
 }
 
-/// Runs a workload with a custom tokio event interval and checks it in the run report.
+/// Runs a workload with each replica choice and a custom tokio event interval, and checks
+/// both in the run report. The choice by requests in flight needs 2 or more replicas, so it
+/// takes effect on a cluster and not on a single container.
 #[tokio::test]
 #[ignore]
-async fn test_latte_cql_event_interval() {
+async fn test_latte_cql_replica_selection_and_event_interval() {
     let db = start_scylla().await.expect("Failed to start ScyllaDB");
 
     let latte = LatteVariant::Cql;
@@ -772,16 +774,61 @@ async fn test_latte_cql_event_interval() {
     };
     latte.schema(&db, &workload, extra_args);
 
-    let result = latte.run(
-        &db,
-        &workload,
-        "5000",
-        &["-f=insert", "--threads=2", "--tokio-event-interval=8"],
+    for replica_selection in ["least-in-flight", "random"] {
+        let result = latte.run(
+            &db,
+            &workload,
+            "5000",
+            &[
+                "-f=insert",
+                "--threads=2",
+                &format!("--replica-selection={replica_selection}"),
+                "--tokio-event-interval=8",
+            ],
+        );
+        assert_latte_success(&result);
+        assert_no_errors(&result);
+        assert_has_throughput_metrics(&result);
+        assert_eq!(
+            report_setting(&result, "Replica selection"),
+            replica_selection
+        );
+        assert_eq!(report_setting(&result, "Tokio event interval"), "8");
+    }
+}
+
+/// The replica choice by requests in flight is rejected with a rack before latte reads the
+/// workload or connects, and a random choice is not. Needs no database.
+#[cfg(feature = "cql")]
+#[test]
+fn test_latte_cql_replica_selection_least_in_flight_is_rejected_with_rack() {
+    let run = |replica_selection: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_latte"));
+        cmd.args([
+            "run",
+            "no_such_workload.rn",
+            "--datacenter=dc1",
+            "--rack=rack1",
+            &format!("--replica-selection={replica_selection}"),
+            "127.0.0.1",
+        ]);
+        run_command(cmd)
+    };
+    let conflict = "'--replica-selection least-in-flight' cannot be used with '--rack'";
+
+    let result = run("least-in-flight");
+    assert_eq!(result.status.code(), Some(2), "{}", result.output);
+    assert!(result.output.contains(conflict), "{}", result.output);
+
+    // It gets past the arguments and fails on the missing workload file.
+    let result = run("random");
+    assert_ne!(result.status.code(), Some(2), "{}", result.output);
+    assert!(!result.output.contains(conflict), "{}", result.output);
+    assert!(
+        result.output.contains("no_such_workload.rn"),
+        "{}",
+        result.output
     );
-    assert_latte_success(&result);
-    assert_no_errors(&result);
-    assert_has_throughput_metrics(&result);
-    assert_eq!(report_setting(&result, "Tokio event interval"), "8");
 }
 
 /// Covers the rows number validation of the 'execute_prepared_with_validation'

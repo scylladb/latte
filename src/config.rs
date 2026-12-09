@@ -229,6 +229,24 @@ pub struct ConnectionConf {
     pub alternator: db_config::AlternatorConnectionOpts,
 }
 
+impl ConnectionConf {
+    /// Checks the combinations of options that clap cannot check by itself.
+    pub fn validate(&self) -> Result<(), String> {
+        // A rack leaves no choice by requests in flight: the replicas of the rack go first,
+        // and a rack mostly has 1 replica of a token.
+        #[cfg(feature = "cql")]
+        if self.rack.is_some()
+            && self.db.replica_selection == db_config::ReplicaSelection::LeastInFlight
+        {
+            return Err(
+                "the argument '--replica-selection least-in-flight' cannot be used with '--rack'"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
 pub enum ValidationStrategy {
     Retry, // Retry 'select' queries if rows number is unexpected.

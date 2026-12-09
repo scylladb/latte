@@ -1,4 +1,4 @@
-use clap::builder::PossibleValue;
+use clap::builder::{ArgPredicate, PossibleValue};
 use clap::{Parser, ValueEnum};
 use scylla::routing::ShardAwarePortRange;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,48 @@ pub struct DbConnectionConf {
     #[serde(default)]
     #[clap(long("tcp-reuse-address"))]
     pub tcp_reuse_address: bool,
+
+    /// How to choose the replica that gets a request.
+    ///
+    /// 'least-in-flight' takes 2 random replicas and sends the request to the one with fewer
+    /// requests in flight, as the Java driver 4.x does. It needs 2 or more replicas.
+    /// 'random' takes a random replica.
+    ///
+    /// With '--rack' the request goes to the replica in that rack. A rack has at most 1 replica
+    /// of a key in a keyspace with tablets (ScyllaDB requires it to be RF-rack-valid), so there
+    /// is nothing to compare. The default is then 'random', and 'least-in-flight' is rejected.
+    // A report of a latte version without this option comes from a run with 'random'.
+    #[serde(default = "ReplicaSelection::random")]
+    #[clap(
+        long("replica-selection"),
+        value_enum,
+        default_value_t,
+        default_value_if("rack", ArgPredicate::IsPresent, "random"),
+        value_name = "MODE"
+    )]
+    pub replica_selection: ReplicaSelection,
+}
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+pub enum ReplicaSelection {
+    Random,
+    #[default]
+    LeastInFlight,
+}
+
+impl ReplicaSelection {
+    fn random() -> Self {
+        ReplicaSelection::Random
+    }
+}
+
+impl Display for ReplicaSelection {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ReplicaSelection::Random => "random",
+            ReplicaSelection::LeastInFlight => "least-in-flight",
+        })
+    }
 }
 
 /// Inclusive local port range, written as `LO..HI`.

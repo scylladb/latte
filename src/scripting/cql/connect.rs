@@ -1,5 +1,7 @@
 use super::cass_error::{CassError, CassErrorKind};
+use super::config::ReplicaSelection;
 use super::context::Context;
+use super::load_balancing::LeastInFlightPolicy;
 use crate::config::ConnectionConf;
 use crate::version::get_version_info;
 use openssl::ssl::{SslContextBuilder, SslFiletype, SslMethod, SslVerifyMode};
@@ -9,6 +11,7 @@ use scylla::policies::load_balancing::DefaultPolicy;
 
 use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session_builder::SessionBuilder;
+use std::sync::Arc;
 
 fn tls_context(conf: &&ConnectionConf) -> Result<Option<TlsContext>, Box<CassError>> {
     if conf.db.ssl {
@@ -63,7 +66,13 @@ pub async fn connect(conf: &ConnectionConf, client_id: &str) -> Result<Context, 
     let profile = ExecutionProfile::builder()
         .consistency(conf.db.consistency.consistency())
         .serial_consistency(Some(conf.db.serial_consistency.serial_consistency()))
-        .load_balancing_policy(policy_builder.build())
+        .load_balancing_policy(match conf.db.replica_selection {
+            ReplicaSelection::Random => policy_builder.build(),
+            ReplicaSelection::LeastInFlight => Arc::new(LeastInFlightPolicy::new(
+                policy_builder.build(),
+                conf.datacenter.clone(),
+            )),
+        })
         .request_timeout(Some(conf.request_timeout))
         .build();
 
@@ -103,5 +112,6 @@ pub async fn connect(conf: &ConnectionConf, client_id: &str) -> Result<Context, 
         conf.retry_number,
         conf.retry_interval,
         conf.validation_strategy,
-    ))
+    )
+    .with_in_flight_tracking(conf.db.replica_selection == ReplicaSelection::LeastInFlight))
 }
