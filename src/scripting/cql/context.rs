@@ -1,5 +1,6 @@
 use super::cass_error::{CassError, CassErrorKind};
 use super::deserialize::RuneRow;
+use super::load_balancing::track_in_flight;
 use super::serialize::RuneQueryParams;
 use crate::config::{RetryInterval, ValidationStrategy};
 use crate::error::LatteError;
@@ -53,6 +54,8 @@ pub struct Context {
     // NOTE: 'session' is defined as optional for being able to test methods
     // which don't 'depend on'/'use' the 'session' object.
     session: Option<Arc<Session>>,
+    /// Whether the load balancing policy counts the requests in flight per node.
+    track_in_flight: bool,
     page_size: u64,
     statements: Arc<TryLock<HashMap<String, Arc<PreparedStatement>>>>,
     pub stats: Arc<TryLock<SessionStats>>,
@@ -115,6 +118,7 @@ impl Context {
         Context {
             start_time: TryLock::new(Instant::now()),
             session: session.map(Arc::new),
+            track_in_flight: false,
             page_size,
             statements: Arc::new(TryLock::new(HashMap::new())),
             stats: Arc::new(TryLock::new(SessionStats::new())),
@@ -149,6 +153,12 @@ impl Context {
         self.load_cycle_count.fetch_add(value, Ordering::Relaxed);
     }
 
+    /// Makes each request count as in flight on its node, for 'LeastInFlightPolicy'.
+    pub fn with_in_flight_tracking(mut self, enabled: bool) -> Self {
+        self.track_in_flight = enabled;
+        self
+    }
+
     /// Clones the context for use by another thread.
     /// The new clone gets fresh statistics.
     /// The user data gets passed through serialization and deserialization to avoid
@@ -159,6 +169,7 @@ impl Context {
         let deserialized: Value = rmp_serde::from_slice(&serialized)?;
         Ok(Context {
             session: self.session.clone(),
+            track_in_flight: self.track_in_flight,
             page_size: self.page_size,
             statements: Arc::new(TryLock::new(self.statements.try_lock().unwrap().clone())),
             stats: Arc::new(TryLock::new(SessionStats::default())),
@@ -193,6 +204,7 @@ impl Context {
         Context {
             start_time: TryLock::new(*self.start_time.try_lock().unwrap()),
             session: self.session.clone(),
+            track_in_flight: self.track_in_flight,
             page_size: self.page_size,
             statements: Arc::clone(&self.statements),
             stats: Arc::clone(&self.stats),
@@ -475,14 +487,22 @@ impl Context {
             let start_time = self.stats.try_lock().unwrap().start_request();
             let rs = match &target {
                 ExecTarget::Prepared(stmt) => {
-                    session
-                        .execute_single_page(stmt, &query_params, paging_state.clone())
-                        .await
+                    track_in_flight(
+                        self.track_in_flight,
+                        session.execute_single_page(stmt, &query_params, paging_state.clone()),
+                    )
+                    .await
                 }
                 ExecTarget::AdHoc(stmt) => {
-                    session
-                        .query_single_page(stmt.clone(), &query_params, paging_state.clone())
-                        .await
+                    track_in_flight(
+                        self.track_in_flight,
+                        session.query_single_page(
+                            stmt.clone(),
+                            &query_params,
+                            paging_state.clone(),
+                        ),
+                    )
+                    .await
                 }
             };
             let current_duration = Instant::now() - start_time;
@@ -633,7 +653,9 @@ impl Context {
                 let mut current_attempt_num = 0;
                 while current_attempt_num <= self.retry_number {
                     let start_time = self.stats.try_lock().unwrap().start_request();
-                    let rs = session.batch(&batch, &batch_values).await;
+                    let rs =
+                        track_in_flight(self.track_in_flight, session.batch(&batch, &batch_values))
+                            .await;
                     let duration = Instant::now() - start_time;
                     match rs {
                         Ok(_) => {

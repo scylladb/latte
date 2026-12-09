@@ -5,4 +5,5 @@ pub mod context;
 pub mod cql_types;
 mod deserialize;
 pub mod functions;
+pub mod load_balancing;
 mod serialize;

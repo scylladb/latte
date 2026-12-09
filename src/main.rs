@@ -7,6 +7,7 @@ use std::process::exit;
 use std::time::{Duration, SystemTime};
 use std::{env, fs};
 
+use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
 use config::RunCommand;
 use futures::stream::FuturesUnordered;
@@ -648,6 +649,17 @@ fn main() {
     let app_cmd = AppConfig::command().version(static_version);
     let app_cmd_matches = app_cmd.get_matches();
     let config = AppConfig::from_arg_matches(&app_cmd_matches).expect("Failed to parse arguments");
+    let connection = match &config.command {
+        Command::Schema(cmd) => Some(&cmd.connection),
+        Command::Load(cmd) => Some(&cmd.connection),
+        Command::Run(cmd) => Some(&cmd.connection),
+        _ => None,
+    };
+    if let Some(Err(e)) = connection.map(|connection| connection.validate()) {
+        AppConfig::command()
+            .error(ErrorKind::ArgumentConflict, e)
+            .exit();
+    }
 
     let run_id = run_id();
     let _guard = if config.enable_logging {

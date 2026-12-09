@@ -634,6 +634,10 @@ impl Display for RunConfigCmp<'_> {
             self.line("TCP SO_REUSEADDR", "", |conf| {
                 conf.connection.db.tcp_reuse_address.to_string()
             }),
+            #[cfg(feature = "cql")]
+            self.line("Replica selection", "", |conf| {
+                conf.connection.db.replica_selection.to_string()
+            }),
             self.line("Concurrency", "req", |conf| {
                 Quantity::from(conf.concurrency)
             }),
@@ -1018,6 +1022,7 @@ fn format_time(timestamp: Option<i64>, format: &str) -> String {
 mod tests {
     use super::RunConfigCmp;
     use crate::config::RunCommand;
+    use crate::scripting::db_config::ReplicaSelection;
     use clap::Parser;
 
     /// Renders the CONFIG section of a run report and returns the value in the row of 'label'.
@@ -1051,17 +1056,86 @@ mod tests {
     }
 
     #[test]
-    fn event_interval_is_shown_with_default() {
+    fn replica_selection_and_event_interval_are_shown_with_defaults() {
+        assert_eq!(
+            config_value(&[], "Replica selection").as_deref(),
+            Some("least-in-flight")
+        );
         assert_eq!(config_value(&[], "Tokio event interval"), None);
     }
 
     #[test]
-    fn event_interval_is_shown_as_given() {
-        let args = ["--tokio-event-interval=8"];
+    fn replica_selection_and_event_interval_are_shown_as_given() {
+        let args = ["--replica-selection=random", "--tokio-event-interval=8"];
+        assert_eq!(
+            config_value(&args, "Replica selection").as_deref(),
+            Some("random")
+        );
         assert_eq!(
             config_value(&args, "Tokio event interval").as_deref(),
             Some("8")
         );
+    }
+
+    #[test]
+    fn replica_selection_is_random_with_rack() {
+        let args = ["--datacenter=dc1", "--rack=rack1"];
+        assert_eq!(
+            config_value(&args, "Replica selection").as_deref(),
+            Some("random")
+        );
+    }
+
+    #[test]
+    fn replica_selection_is_random_in_a_report_without_it() {
+        let conf = RunCommand::try_parse_from(["latte", "workload.rn"]).unwrap();
+        let mut json = serde_json::to_value(&conf).unwrap();
+        assert!(remove_key(&mut json, "replica_selection"));
+        let conf: RunCommand = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            conf.connection.db.replica_selection,
+            ReplicaSelection::Random
+        );
+    }
+
+    /// Removes 'key' from the first JSON object that has it. Returns whether it found one.
+    fn remove_key(json: &mut serde_json::Value, key: &str) -> bool {
+        match json {
+            serde_json::Value::Object(map) => {
+                map.remove(key).is_some() || map.values_mut().any(|v| remove_key(v, key))
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn replica_selection_random_is_accepted_with_rack() {
+        let args = [
+            "--datacenter=dc1",
+            "--rack=rack1",
+            "--replica-selection=random",
+        ];
+        assert_eq!(
+            config_value(&args, "Replica selection").as_deref(),
+            Some("random")
+        );
+    }
+
+    #[test]
+    fn replica_selection_least_in_flight_is_rejected_with_rack() {
+        let rack = ["latte", "workload.rn", "--datacenter=dc1", "--rack=rack1"];
+        let parse = |selection: &[&'static str]| {
+            RunCommand::try_parse_from(rack.iter().chain(selection).copied()).unwrap()
+        };
+        assert!(parse(&[]).connection.validate().is_ok());
+        assert!(parse(&["--replica-selection=random"])
+            .connection
+            .validate()
+            .is_ok());
+        assert!(parse(&["--replica-selection=least-in-flight"])
+            .connection
+            .validate()
+            .is_err());
     }
 
     #[test]
