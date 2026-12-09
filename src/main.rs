@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{stdout, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{Duration, SystemTime};
@@ -593,16 +594,21 @@ fn edit_workload(workload: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn init_runtime(thread_count: usize) -> std::io::Result<Runtime> {
-    if thread_count == 1 {
-        Builder::new_current_thread().enable_all().build()
+fn init_runtime(
+    thread_count: usize,
+    event_interval: Option<NonZeroU32>,
+) -> std::io::Result<Runtime> {
+    let mut builder = if thread_count == 1 {
+        Builder::new_current_thread()
     } else {
-        Builder::new_multi_thread()
-            .worker_threads(thread_count)
-            .enable_all()
-            .enable_alt_timer()
-            .build()
+        let mut builder = Builder::new_multi_thread();
+        builder.worker_threads(thread_count).enable_alt_timer();
+        builder
+    };
+    if let Some(event_interval) = event_interval {
+        builder.event_interval(event_interval.get());
     }
+    builder.enable_all().build()
 }
 
 fn setup_logging(run_id: &str, config: &AppConfig) -> Result<WorkerGuard> {
@@ -657,12 +663,12 @@ fn main() {
     };
 
     let command = config.command;
-    let thread_count = match &command {
-        Command::Run(cmd) => cmd.threads.get(),
-        Command::Load(cmd) => cmd.threads.get(),
-        _ => 1,
+    let (thread_count, event_interval) = match &command {
+        Command::Run(cmd) => (cmd.threads.get(), cmd.tokio_event_interval),
+        Command::Load(cmd) => (cmd.threads.get(), cmd.tokio_event_interval),
+        _ => (1, None),
     };
-    let runtime = init_runtime(thread_count);
+    let runtime = init_runtime(thread_count, event_interval);
     if let Err(e) = runtime.unwrap().block_on(async_main(run_id, command)) {
         eprintln!("error: {e}");
         exit(128);

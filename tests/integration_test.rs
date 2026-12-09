@@ -758,6 +758,32 @@ async fn test_latte_cql_shard_aware_port_range_and_reuse_address() {
     assert_eq!(report_setting(&result, "TCP SO_REUSEADDR"), "true");
 }
 
+/// Runs a workload with a custom tokio event interval and checks it in the run report.
+#[tokio::test]
+#[ignore]
+async fn test_latte_cql_event_interval() {
+    let db = start_scylla().await.expect("Failed to start ScyllaDB");
+
+    let latte = LatteVariant::Cql;
+    let workload = workload_path("data_validation.rn");
+    let extra_args: &[&str] = match db._container {
+        Some(_) => &["-P", "replication_factor=1"], // Running in a single container
+        None => &[],
+    };
+    latte.schema(&db, &workload, extra_args);
+
+    let result = latte.run(
+        &db,
+        &workload,
+        "5000",
+        &["-f=insert", "--threads=2", "--tokio-event-interval=8"],
+    );
+    assert_latte_success(&result);
+    assert_no_errors(&result);
+    assert_has_throughput_metrics(&result);
+    assert_eq!(report_setting(&result, "Tokio event interval"), "8");
+}
+
 /// Covers the rows number validation of the 'execute_prepared_with_validation'
 /// and 'execute_with_validation' context functions against multi-row partitions
 /// of different sizes. Its 'get_many' and 'count' functions pass the unsigned

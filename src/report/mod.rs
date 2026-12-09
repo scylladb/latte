@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::io::{BufReader, BufWriter};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 use strum::IntoEnumIterator;
@@ -232,6 +232,12 @@ impl Rational for usize {
 }
 
 impl Rational for NonZeroUsize {
+    fn ratio(a: Self, b: Self) -> Option<f32> {
+        Some(a.get() as f32 / b.get() as f32)
+    }
+}
+
+impl Rational for NonZeroU32 {
     fn ratio(a: Self, b: Self) -> Option<f32> {
         Some(a.get() as f32 / b.get() as f32)
     }
@@ -613,6 +619,9 @@ impl Display for RunConfigCmp<'_> {
 
         let lines: Vec<Box<dyn Display>> = vec![
             self.line("Threads", "", |conf| Quantity::from(conf.threads)),
+            self.line("Tokio event interval", "", |conf| {
+                Quantity::from(conf.tokio_event_interval)
+            }),
             #[cfg(feature = "cql")]
             self.line("Connections", "", |conf| {
                 Quantity::from(conf.connection.db.count)
@@ -1038,6 +1047,20 @@ mod tests {
         assert_eq!(
             config_value(&[], "TCP SO_REUSEADDR").as_deref(),
             Some("false")
+        );
+    }
+
+    #[test]
+    fn event_interval_is_shown_with_default() {
+        assert_eq!(config_value(&[], "Tokio event interval"), None);
+    }
+
+    #[test]
+    fn event_interval_is_shown_as_given() {
+        let args = ["--tokio-event-interval=8"];
+        assert_eq!(
+            config_value(&args, "Tokio event interval").as_deref(),
+            Some("8")
         );
     }
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -338,6 +338,13 @@ pub struct LoadCommand {
     #[clap(short('t'), long, default_value = "1", value_name = "COUNT")]
     pub threads: NonZeroUsize,
 
+    /// Number of tasks that a busy worker thread runs between 2 checks for network events.
+    /// Tokio's default is 61. A lower value picks up responses and flushes requests sooner
+    /// when the threads have many requests in flight, at the cost of more system calls.
+    #[serde(default)]
+    #[clap(long("tokio-event-interval"), value_name = "COUNT")]
+    pub tokio_event_interval: Option<NonZeroU32>,
+
     /// Max number of concurrent async requests per thread during data loading phase.
     #[clap(long, default_value = "512", value_name = "COUNT")]
     pub concurrency: NonZeroUsize,
@@ -399,6 +406,13 @@ pub struct RunCommand {
     /// Number of worker threads used by the driver.
     #[clap(short('t'), long, default_value = "1", value_name = "COUNT")]
     pub threads: NonZeroUsize,
+
+    /// Number of tasks that a busy worker thread runs between 2 checks for network events.
+    /// Tokio's default is 61. A lower value picks up responses and flushes requests sooner
+    /// when the threads have many requests in flight, at the cost of more system calls.
+    #[serde(default)]
+    #[clap(long("tokio-event-interval"), value_name = "COUNT")]
+    pub tokio_event_interval: Option<NonZeroU32>,
 
     /// Max number of concurrent async requests per thread during the main benchmark phase.
     #[clap(short('p'), long, default_value = "128", value_name = "COUNT")]
