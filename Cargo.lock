@@ -2313,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "latte-cli"
-version = "0.60.0-scylladb"
+version = "0.61.0-scylladb"
 dependencies = [
  "alternator-client",
  "anyhow",
