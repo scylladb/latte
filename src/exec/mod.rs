@@ -1,7 +1,7 @@
 //! Implementation of the main benchmarking loop
 
 use futures::channel::mpsc::{channel, Receiver, Sender};
-use futures::{pin_mut, Future, SinkExt, Stream, StreamExt};
+use futures::{pin_mut, SinkExt, Stream, StreamExt};
 use itertools::Itertools;
 use pin_project::pin_project;
 use status_line::StatusLine;
@@ -21,10 +21,12 @@ use crate::{
     BenchmarkStats, BoundedCycleCounter, Interval, Progress, Recorder, Workload, WorkloadStats,
 };
 use chunks::ChunksExt;
+use timer::PacingTimer;
 
 mod chunks;
 pub mod cycle;
 pub mod progress;
+mod timer;
 pub mod workload;
 
 /// Infinite iterator returning floats that form a sinusoidal wave
@@ -64,7 +66,7 @@ impl Iterator for InfiniteSinusoidalIterator {
 struct SinusoidalIntervalStream {
     tick_iterator: InfiniteSinusoidalIterator,
     next_expected_tick: Instant,
-    sleep: Pin<Box<tokio::time::Sleep>>,
+    timer: PacingTimer,
 }
 
 impl Unpin for SinusoidalIntervalStream {}
@@ -77,7 +79,7 @@ impl SinusoidalIntervalStream {
         Self {
             tick_iterator,
             next_expected_tick: now + initial_duration,
-            sleep: Box::pin(tokio::time::sleep(initial_duration)),
+            timer: PacingTimer::new(),
         }
     }
 
@@ -109,12 +111,9 @@ impl Stream for SinusoidalIntervalStream {
                 self.next_expected_tick = next_tick;
                 return Poll::Ready(Some(current_expected_tick));
             }
-            // NOTE: Reuse the pinned Sleep timer instead of spawning a new task per tick
-            let sleep_duration = self.next_expected_tick - now;
-            self.sleep
-                .as_mut()
-                .reset(tokio::time::Instant::now() + sleep_duration);
-            if self.sleep.as_mut().poll(cx).is_pending() {
+            // NOTE: Reuse one timer instead of creating one per tick
+            let deadline = self.next_expected_tick;
+            if self.timer.poll_until(deadline, cx).is_pending() {
                 return Poll::Pending;
             }
             // NOTE: The timer may complete right in the 'poll' call above, without registering
@@ -613,6 +612,28 @@ mod test {
                     "tick interval {interval:?} deviates too much from expected {expected:?}"
                 );
             }
+        }
+
+        /// With --rate, latency counts from the scheduled time of a tick,
+        /// so a late tick adds latte's own delay to the reported latency.
+        /// With tokio's 1 ms timer, ticks at this rate came about 0.6 ms late in the median.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn ticks_are_not_late() {
+            let rate = 4000.0; // 0.25ms per tick
+            let mut stream = SinusoidalIntervalStream::new(rate, 0.0, 0.0);
+            let mut late = Vec::new();
+            for _ in 0..400 {
+                let tick = stream.next().await.expect("the stream must not end");
+                late.push(Instant::now() - tick);
+            }
+            late.sort();
+            let median = late[late.len() / 2];
+            // Wide tolerance for busy CI hosts: precise ticks are late by tens of µs
+            assert!(
+                median < Duration::from_micros(200),
+                "ticks are late by {median:?} in the median"
+            );
         }
 
         /// With sinusoidal amplitude, tick intervals should visibly vary.
