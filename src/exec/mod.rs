@@ -60,11 +60,18 @@ impl Iterator for InfiniteSinusoidalIterator {
     }
 }
 
+/// How late Tokio's timer may fire: it fires on 1ms ticks.
+const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
+
 /// Custom interval stream for sinusoidal ticking.
 struct SinusoidalIntervalStream {
     tick_iterator: InfiniteSinusoidalIterator,
     next_expected_tick: Instant,
     sleep: Pin<Box<tokio::time::Sleep>>,
+    /// The stream returned 'Pending' and waits for the timer
+    waiting_on_timer: bool,
+    /// When the stream was polled again after waiting for the timer
+    woke_at: Instant,
 }
 
 impl Unpin for SinusoidalIntervalStream {}
@@ -78,7 +85,23 @@ impl SinusoidalIntervalStream {
             tick_iterator,
             next_expected_tick: now + initial_duration,
             sleep: Box::pin(tokio::time::sleep(initial_duration)),
+            waiting_on_timer: false,
+            woke_at: now,
         }
+    }
+
+    /// Returns the time the latency of a tick counts from.
+    ///
+    /// Tokio's timer fires up to 1ms late, so the stream sends the ticks of a millisecond together.
+    /// That wait is latte's own, not the database's, so the latency counts from the wake-up instead.
+    /// The shift is capped at the timer resolution, so a later wake-up of a busy loader still counts.
+    /// Ticks scheduled after the last wake-up and emitted late because all request slots are busy
+    /// keep their scheduled time: the stream is not polled while it waits for a slot,
+    /// so 'woke_at' does not move.
+    /// A tick of a wake-up's burst that waits for a slot still counts from the wake-up:
+    /// the stream cannot tell a slot taken by the burst from one held by a slow response.
+    fn reported_tick(&self, scheduled: Instant) -> Instant {
+        scheduled.max(self.woke_at.min(scheduled + TIMER_RESOLUTION))
     }
 
     fn next_interval_duration(&mut self) -> tokio::time::Duration {
@@ -89,25 +112,30 @@ impl SinusoidalIntervalStream {
 }
 
 impl Stream for SinusoidalIntervalStream {
-    // NOTE: pass through the 'scheduled time' for further
-    //       coordinated omission fixed latency calculations.
+    // NOTE: pass through the time the latency counts from, the scheduled time
+    //       without the timer's own delay (see 'reported_tick'),
+    //       for further coordinated omission fixed latency calculations.
     type Item = Instant;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
             let now = Instant::now();
+            if self.waiting_on_timer {
+                self.waiting_on_timer = false;
+                self.woke_at = now;
+            }
             let current_expected_tick = self.next_expected_tick;
             if now >= self.next_expected_tick {
                 let interval_duration = self.next_interval_duration();
                 self.next_expected_tick += interval_duration;
-                return Poll::Ready(Some(current_expected_tick));
+                return Poll::Ready(Some(self.reported_tick(current_expected_tick)));
             }
             // NOTE: If we are behind, keep trying to emit ticks until we catch up
             let interval_duration = self.next_interval_duration();
             let next_tick = self.next_expected_tick + interval_duration;
             if next_tick <= now {
                 self.next_expected_tick = next_tick;
-                return Poll::Ready(Some(current_expected_tick));
+                return Poll::Ready(Some(self.reported_tick(current_expected_tick)));
             }
             // NOTE: Reuse the pinned Sleep timer instead of spawning a new task per tick
             let sleep_duration = self.next_expected_tick - now;
@@ -115,6 +143,7 @@ impl Stream for SinusoidalIntervalStream {
                 .as_mut()
                 .reset(tokio::time::Instant::now() + sleep_duration);
             if self.sleep.as_mut().poll(cx).is_pending() {
+                self.waiting_on_timer = true;
                 return Poll::Pending;
             }
             // NOTE: The timer may complete right in the 'poll' call above, without registering
@@ -593,26 +622,53 @@ mod test {
             );
         }
 
-        /// With zero amplitude, consecutive ticks should be uniformly spaced.
+        /// With zero amplitude, ticks should be scheduled at a constant interval.
+        /// The emitted times are not checked: Tokio's timer fires on 1ms ticks,
+        /// so the ticks of a millisecond are emitted together.
         #[tokio::test]
         async fn constant_rate_produces_uniform_ticks() {
             let rate = 2000.0; // 0.5ms per tick
             let mut stream = SinusoidalIntervalStream::new(rate, 0.0, 0.0);
-            let mut timestamps = Vec::new();
             for _ in 0..20 {
-                if let Some(tick_time) = stream.next().await {
-                    timestamps.push(tick_time);
-                }
+                assert_eq!(stream.next_interval_duration(), Duration::from_micros(500));
             }
-            let expected = Duration::from_micros(500);
-            for pair in timestamps.windows(2) {
-                let interval = pair[1].duration_since(pair[0]);
-                let diff = interval.abs_diff(expected);
-                assert!(
-                    diff < Duration::from_micros(200),
-                    "tick interval {interval:?} deviates too much from expected {expected:?}"
-                );
+        }
+
+        /// Latency counts from the emitted tick, so Tokio's 1ms timer must not make it late.
+        /// Without the shift to the wake-up time, ticks at this rate were about 0.6ms late
+        /// in the median.
+        #[tokio::test]
+        async fn ticks_are_not_late() {
+            let rate = 4000.0; // 0.25ms per tick
+            let mut stream = SinusoidalIntervalStream::new(rate, 0.0, 0.0);
+            let mut late = Vec::new();
+            for _ in 0..400 {
+                let tick = stream.next().await.expect("the stream must not end");
+                late.push(Instant::now() - tick);
             }
+            late.sort();
+            let median = late[late.len() / 2];
+            // Wide tolerance for busy CI hosts: the ticks are late by a few µs
+            assert!(
+                median < Duration::from_micros(200),
+                "ticks are late by {median:?} in the median"
+            );
+        }
+
+        /// A consumer that does not take ticks is like a worker with all request slots busy.
+        /// The ticks it misses must keep their scheduled time, so a real backlog stays visible.
+        #[tokio::test]
+        async fn backlog_keeps_scheduled_time() {
+            let rate = 2000.0; // 0.5ms per tick
+            let mut stream = SinusoidalIntervalStream::new(rate, 0.0, 0.0);
+            let _ = stream.next().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let tick = stream.next().await.expect("the stream must not end");
+            let late = Instant::now() - tick;
+            assert!(
+                late > Duration::from_millis(5),
+                "a tick missed for 10ms is reported only {late:?} late"
+            );
         }
 
         /// With sinusoidal amplitude, tick intervals should visibly vary.
