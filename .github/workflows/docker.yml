@@ -101,20 +101,18 @@ jobs:
           path: digests
 
       - name: Create Multi-Arch Manifest and Push
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           ls -Rl digests
           SHA_AMD=$(cat digests/digest-amd/digest-amd)
           SHA_ARM=$(cat digests/digest-arm/digest-arm)
-          echo SHA_AMD=$SHA_AMD
-          echo SHA_ARM=$SHA_ARM
-          docker manifest create scylladb/latte:${{ inputs.version }} \
-            --amend scylladb/latte@$SHA_AMD \
-            --amend scylladb/latte@$SHA_ARM
-          docker manifest push scylladb/latte:${{ inputs.version }}
-          docker manifest inspect scylladb/latte:${{ inputs.version }}
-
-          docker manifest create scylladb/latte:latest \
-            --amend scylladb/latte@$SHA_AMD \
-            --amend scylladb/latte@$SHA_ARM
-          docker manifest push scylladb/latte:latest
-          docker manifest inspect scylladb/latte:latest
+          echo "SHA_AMD=$SHA_AMD"
+          echo "SHA_ARM=$SHA_ARM"
+          for IMAGE_TAG in "$VERSION" latest; do
+            docker manifest create "scylladb/latte:$IMAGE_TAG" \
+              --amend "scylladb/latte@$SHA_AMD" \
+              --amend "scylladb/latte@$SHA_ARM"
+            docker manifest push "scylladb/latte:$IMAGE_TAG"
+            docker manifest inspect "scylladb/latte:$IMAGE_TAG"
+          done
