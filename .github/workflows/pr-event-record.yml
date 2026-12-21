@@ -1,0 +1,36 @@
+# Records a pull request event for call_jira_sync.yml, which runs after it on
+# `workflow_run`: GitHub blocks `pull_request_target` in public repositories.
+# It runs with no permissions and no secrets, so a fork PR can change it safely;
+# call_jira_sync.yml treats the artifact as untrusted.
+# The workflow name and the artifact layout are the ones scylladb/github-automation
+# expects (its README, "Callers Without pull_request_target").
+name: PR event
+
+on:
+  pull_request:
+    types: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+
+permissions: {}
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record the event
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          REVIEWER: ${{ github.event.requested_reviewer.login }}
+        run: |
+          mkdir pr-event
+          # printf, not echo: echo would take a label such as `-n` as an option
+          printf '%s\n' "$PR_NUMBER" > pr-event/number
+          printf '%s\n' "$ACTION" > pr-event/action
+          printf '%s\n' "$LABEL" > pr-event/label
+          printf '%s\n' "$REVIEWER" > pr-event/requested_reviewer
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pr-event
+          path: pr-event/

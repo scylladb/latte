@@ -1,8 +1,26 @@
 name: Sync Jira Based on PR Events
 
+# GitHub blocks `pull_request_target` in public repositories, so the PR events are
+# recorded by pr-event-record.yml ("PR event") and this workflow runs after it.
 on:
-  pull_request_target:
-    types: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+  workflow_run:
+    workflows: [PR event]
+    types: [completed]
+  # Replays an event the recorder missed
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        required: true
+      action:
+        required: true
+        type: choice
+        options: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+      label:
+        description: 'For labeled/unlabeled: the label'
+        default: ''
+      requested_reviewer:
+        description: 'For review_requested: the reviewer'
+        default: ''
 
 permissions:
   contents: read
@@ -10,9 +28,20 @@ permissions:
   issues: write
 
 jobs:
+  event:
+    uses: scylladb/github-automation/.github/workflows/read-pr-event.yaml@ac32c8e272f1e66a05724946ec6c087bbc43c19f # main
+    permissions:
+      actions: read
+      pull-requests: read
+
   jira-sync:
-    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@7fcfb39cf59fa94aead549482584fa5c17a1ff1a # main
+    needs: event
+    if: needs.event.outputs.pr_number != ''
+    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@ac32c8e272f1e66a05724946ec6c087bbc43c19f # main
     with:
-      caller_action: ${{ github.event.action }}
+      caller_action: ${{ needs.event.outputs.action }}
+      pr_number: ${{ needs.event.outputs.pr_number }}
+      label: ${{ needs.event.outputs.label }}
+      requested_reviewer: ${{ needs.event.outputs.requested_reviewer }}
     secrets:
       caller_jira_auth: ${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}
