@@ -10,11 +10,6 @@ on:
         default: "dev"
         required: false
         type: string
-    secrets:
-      DOCKERHUB_TOKEN:
-        required: true
-      DOCKERHUB_USERNAME:
-        required: true
 
   workflow_dispatch:
     inputs:
@@ -23,96 +18,92 @@ on:
         required: true
         type: string
 
+env:
+  IMAGE: scylladb/latte
+
 jobs:
+  # Builds with no registry login: everything it pulls is public,
+  # and the code it compiles never sees a Docker Hub token.
   build-image:
-    name: Build ${{ matrix.build.platform }}
-    runs-on: ubuntu-26.04${{ matrix.build.platform == 'linux/arm64/v8' && '-arm' || '' }}
+    name: Build linux/${{ matrix.arch }}
+    runs-on: ubuntu-26.04${{ matrix.arch == 'arm64' && '-arm' || '' }}
     strategy:
       matrix:
-        build:
-          - platform: linux/amd64
-            arch_short: amd
-          - platform: linux/arm64/v8
-            arch_short: arm
+        arch: [amd64, arm64]
     steps:
       - name: Checkout Repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
 
-      - name: Log in to DockerHub
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
 
-      - name: Enable BuildKit
-        run: echo "DOCKER_BUILDKIT=1" >> $GITHUB_ENV
-
-      - name: Build and Cache Image for the ${{ matrix.build.platform }} platform
+      - name: Build the image for the linux/${{ matrix.arch }} platform
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           docker buildx build \
-            -t scylladb/latte \
-            --platform ${{ matrix.build.platform }} \
+            --platform "linux/$ARCH" \
             --provenance false \
-            --metadata-file metadata \
-            --output push-by-digest=true,type=image,oci-mediatypes=true,push=true \
+            --output "type=oci,dest=image-$ARCH.tar" \
             .
-          echo "Metadata file info:"
-          cat metadata
-          CURRENT_SHA=$(grep -oP '"containerimage.digest": *"\Ksha256:[a-f0-9]+' metadata)
-          echo CURRENT_SHA=$CURRENT_SHA
-          echo $CURRENT_SHA > digest-${{ matrix.build.arch_short }}
 
-      - name: Upload Digest Artifact
+      - name: Upload the image
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: digest-${{ matrix.build.arch_short }}
-          path: digest-${{ matrix.build.arch_short }}
+          name: image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar
+          retention-days: 7
 
+  # The only job that logs in to Docker Hub. It pushes the built images as they are.
   push-images:
     name: Push Multiarch Images
     needs: build-image
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      id-token: write # Docker Hub OIDC login
+    env:
+      VERSION: ${{ inputs.version }}
+      # The OIDC connection of the scylladb Docker Hub org; not a secret.
+      DOCKERHUB_OIDC_CONNECTIONID: 6502d401-f167-4aa1-b97b-fc30158229f4
     steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Download the images
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          fetch-depth: 0
+          pattern: image-*
+          path: images
 
-      - name: Log in to DockerHub
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
+      # Before the login: the OIDC token can't pull the public BuildKit image.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
 
-      - name: Enable BuildKit
-        run: echo "DOCKER_BUILDKIT=1" >> $GITHUB_ENV
-
-      - name: Download Digests
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - name: Log in to DockerHub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          path: digests
+          username: scylladb
 
-      - name: Create Multi-Arch Manifest and Push
-        env:
-          VERSION: ${{ inputs.version }}
+      - name: Push the Multi-Arch Image
         run: |
-          ls -Rl digests
-          SHA_AMD=$(cat digests/digest-amd/digest-amd)
-          SHA_ARM=$(cat digests/digest-arm/digest-arm)
-          echo "SHA_AMD=$SHA_AMD"
-          echo "SHA_ARM=$SHA_ARM"
+          mkdir push
+          CONTEXTS=()
+          for ARCH in amd64 arm64; do
+            mkdir "push/$ARCH"
+            tar -xf "images/image-$ARCH/image-$ARCH.tar" -C "push/$ARCH"
+            DIGEST=$(jq -r '.manifests[0].digest' "push/$ARCH/index.json")
+            echo "$ARCH: $DIGEST"
+            CONTEXTS+=(--build-context "image-$ARCH=oci-layout://$PWD/push/$ARCH@$DIGEST")
+          done
+          # Each platform takes its prebuilt image and adds nothing to it,
+          # so this build pulls nothing and pushes the same image digests.
+          printf 'ARG TARGETARCH\nFROM image-${TARGETARCH}\n' > push/Dockerfile
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --provenance false \
+            "${CONTEXTS[@]}" \
+            --output "type=image,\"name=$IMAGE:$VERSION,$IMAGE:latest\",oci-mediatypes=true,push=true" \
+            push
           for IMAGE_TAG in "$VERSION" latest; do
-            docker manifest create "scylladb/latte:$IMAGE_TAG" \
-              --amend "scylladb/latte@$SHA_AMD" \
-              --amend "scylladb/latte@$SHA_ARM"
-            docker manifest push "scylladb/latte:$IMAGE_TAG"
-            docker manifest inspect "scylladb/latte:$IMAGE_TAG"
+            docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG"
           done
