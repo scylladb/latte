@@ -39,6 +39,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          cache-binary: false # a published image must not depend on a shared cache
 
       - name: Build the image for the linux/${{ matrix.arch }} platform
         env:
@@ -79,6 +81,8 @@ jobs:
       # Before the login: the OIDC token can't pull the public BuildKit image.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          cache-binary: false # a published image must not depend on a shared cache
 
       - name: Log in to DockerHub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
