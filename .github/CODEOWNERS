@@ -1,0 +1,3 @@
+# The workflows publish the releases and the Docker images,
+# so a change to them needs a review of one of the maintainers.
+/.github/ @vponomaryov @fruch
