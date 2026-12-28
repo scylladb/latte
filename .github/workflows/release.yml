@@ -65,11 +65,11 @@ jobs:
   docker_build:
     uses: ./.github/workflows/docker.yml
     needs: [get_tag]
+    permissions:
+      contents: read
+      id-token: write # Docker Hub OIDC login
     with:
       version: ${{ needs.get_tag.outputs.tag }}
-    secrets:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   release-artifacts:
     needs: [get_tag, release]
