@@ -102,6 +102,14 @@ impl BoundedCycleCounter {
         }
     }
 
+    /// Returns the time after which no new cycles get issued, if it is known upfront.
+    pub fn deadline(&self) -> Option<Instant> {
+        match self.duration {
+            Interval::Time(duration) => Some(self.start_time + duration),
+            Interval::Count(_) | Interval::Unbounded => None,
+        }
+    }
+
     fn cycle_number(&mut self, result: u64) -> i64 {
         self.cycle_start + (result % self.cycle_range_size) as i64
     }
