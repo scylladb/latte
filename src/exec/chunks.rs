@@ -4,9 +4,9 @@ use pin_project::pin_project;
 use std::cmp;
 use std::fmt::Debug;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use tokio::time::interval;
-use tokio::time::{Duration, MissedTickBehavior};
+use tokio::time::{Duration, Instant, MissedTickBehavior};
 use tokio_stream::wrappers::IntervalStream;
 
 pub trait ChunksExt: Stream {
@@ -50,6 +50,8 @@ pub struct ChunksAggregated<Src, Chunk, NewChunkFn, AddFn> {
     max_chunk_size: u64,
     #[pin]
     clock: Clock,
+    /// When the source stops starting new items; taken once the tick following it is skipped
+    deadline: Option<Instant>,
     current_chunk: Option<Chunk>,
     current_chunk_size: u64,
 }
@@ -90,9 +92,21 @@ where
             src: src.fuse(),
             max_chunk_size,
             clock,
+            deadline: None,
             current_chunk,
             current_chunk_size: 0,
         }
+    }
+
+    /// Sets the time when the source stops starting new items and only finishes the pending ones.
+    ///
+    /// The first period ending at or after the deadline doesn't end its chunk.
+    /// Otherwise, the few items finished after it would make a tiny last chunk,
+    /// with statistics not comparable to the full ones.
+    /// Only one period end is skipped, so a source finishing slowly still emits chunks.
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     fn next_chunk(self: Pin<&mut Self>) -> Option<Chunk> {
@@ -105,6 +119,27 @@ where
         let this = self.project();
         *this.current_chunk_size = 0;
         this.current_chunk.take()
+    }
+}
+
+/// Waits for the end of the current period, skipping the first one that ends after the deadline.
+fn poll_period_end(
+    mut clock: Pin<&mut Clock>,
+    deadline: &mut Option<Instant>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    loop {
+        let tick = match clock.as_mut().project() {
+            ClockProj::Some(clock) => ready!(clock.poll_next(cx)),
+            ClockProj::None => return Poll::Pending,
+        };
+        // NOTE: after skipping a tick, poll the clock again, so it wakes this task up on the next one
+        if deadline
+            .take_if(|deadline| tick.is_some_and(|tick| tick >= *deadline))
+            .is_none()
+        {
+            return Poll::Ready(());
+        }
     }
 }
 
@@ -150,13 +185,10 @@ where
         }
 
         // Check the clock, if installed
-        let deadline_reached = match this.clock.as_mut().project() {
-            ClockProj::Some(clock) => clock.poll_next(cx).is_ready(),
-            ClockProj::None => false,
-        };
+        let period_ended = poll_period_end(this.clock.as_mut(), this.deadline, cx).is_ready();
 
         // Either the time limit reached or the item count limit reached - switch to the next batch
-        if deadline_reached || this.current_chunk_size >= this.max_chunk_size {
+        if period_ended || this.current_chunk_size >= this.max_chunk_size {
             return Poll::Ready(self.next_chunk());
         }
 
@@ -174,8 +206,17 @@ mod test {
     use crate::exec::chunks::{ChunksAggregated, ChunksExt};
     use futures::{stream, FutureExt, StreamExt};
     use std::time::Duration;
-    use tokio::time::interval;
+    use tokio::time::{interval, sleep_until, Instant};
     use tokio_stream::wrappers::IntervalStream;
+
+    /// Emits an item at each of the given times in milliseconds, then ends.
+    fn items_at(times_ms: &'static [u64]) -> impl futures::Stream<Item = u64> + Unpin {
+        let start = Instant::now();
+        Box::pin(stream::iter(times_ms).then(move |&t| async move {
+            sleep_until(start + Duration::from_millis(t)).await;
+            t
+        }))
+    }
 
     #[tokio::test]
     async fn test_empty() {
@@ -215,5 +256,43 @@ mod test {
         assert_eq!(batched.next().await, Some(vec![3, 4]));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(batched.next().await, Some(vec![5]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_items_finished_after_deadline_join_last_chunk() {
+        // The deadline passes just before the 2nd period ends, like in a benchmark
+        // which starts its clock before starting the workers.
+        let deadline = Instant::now() + Duration::from_millis(1999);
+        let results: Vec<_> = items_at(&[500, 1500, 1990, 2003])
+            .chunks_aggregated(u64::MAX, Duration::from_secs(1), Vec::new, Vec::push)
+            .with_deadline(Some(deadline))
+            .collect()
+            .await;
+        assert_eq!(results, vec![vec![500], vec![1500, 1990, 2003]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_only_one_period_end_is_skipped_after_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(1999);
+        let results: Vec<_> = items_at(&[500, 1500, 2500, 3500, 4500])
+            .chunks_aggregated(u64::MAX, Duration::from_secs(1), Vec::new, Vec::push)
+            .with_deadline(Some(deadline))
+            .collect()
+            .await;
+        assert_eq!(
+            results,
+            vec![vec![500], vec![1500, 2500], vec![3500], vec![4500]]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_deadline_inside_period_keeps_chunks() {
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let results: Vec<_> = items_at(&[500, 1500, 2400, 2510])
+            .chunks_aggregated(u64::MAX, Duration::from_secs(1), Vec::new, Vec::push)
+            .with_deadline(Some(deadline))
+            .collect()
+            .await;
+        assert_eq!(results, vec![vec![500], vec![1500], vec![2400, 2510]]);
     }
 }

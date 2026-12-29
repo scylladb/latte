@@ -189,6 +189,7 @@ async fn run_stream(
     progress: Arc<StatusLine<Progress>>,
     mut out: Sender<Result<WorkloadStats>>,
 ) {
+    let deadline = cycle_counter.deadline();
     let mut iter_counter = cycle_counter;
     let sample_size = sampling.count().unwrap_or(u64::MAX);
     let sample_duration = sampling.period().unwrap_or(tokio::time::Duration::MAX);
@@ -209,6 +210,7 @@ async fn run_stream(
                 errors.push(e)
             }
         })
+        .with_deadline(deadline.map(Into::into))
         .map(|errors| (workload.take_stats(Instant::now()), errors));
 
     pin_mut!(stats_stream);
